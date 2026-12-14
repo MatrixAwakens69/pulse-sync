@@ -1,0 +1,14 @@
+# Python environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Packaging
+*.egg-info/
+build/
+dist/
+
+# IDE and local configuration
+.vscode/
+.env

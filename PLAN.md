@@ -47,3 +47,9 @@
 6. Operational APIs, health/readiness, metrics, connector status, sync triggers, and DLQ inspection.
 7. Docker Compose, mock upstream, end-to-end fixtures, and comprehensive tests.
 8. Full verification, documentation, and final commit.
+
+## Local environment policy
+
+- Each project has an isolated `.venv` virtual environment.
+- `.venv/` is excluded from Git.
+- Dependencies are installed into `.venv` before running tests or the application.
