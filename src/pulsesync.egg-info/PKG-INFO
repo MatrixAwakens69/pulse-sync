@@ -1,0 +1,13 @@
+Metadata-Version: 2.4
+Name: pulsesync
+Version: 0.1.0
+Summary: Resilient multi-source webhook and API ingestion engine
+Requires-Python: >=3.12
+Requires-Dist: fastapi>=0.136
+Requires-Dist: uvicorn[standard]>=0.49
+Requires-Dist: asyncpg>=0.30
+Requires-Dist: redis>=6.4
+Provides-Extra: dev
+Requires-Dist: httpx>=0.28; extra == "dev"
+Requires-Dist: ruff>=0.12; extra == "dev"
+Requires-Dist: mypy>=1.17; extra == "dev"
