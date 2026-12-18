@@ -7,6 +7,7 @@ class Settings:
     database_url: str
     redis_url: str
     webhook_secret: str
+    mock_rest_base_url: str = "http://mock-upstream:9000"
     payload_limit_bytes: int = 1_048_576
     job_claims: int = 10
     job_lease_seconds: int = 30
@@ -35,6 +36,7 @@ class Settings:
             database_url=database_url,
             redis_url=redis_url,
             webhook_secret=webhook_secret,
+            mock_rest_base_url=os.getenv("MOCK_REST_BASE_URL", "http://mock-upstream:9000"),
             payload_limit_bytes=payload_limit,
             job_claims=int(os.getenv("JOB_CLAIMS", "10")),
             job_lease_seconds=int(os.getenv("JOB_LEASE_SECONDS", "30")),

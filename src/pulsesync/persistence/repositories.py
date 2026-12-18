@@ -2,7 +2,7 @@ import hmac
 import json
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -19,6 +19,143 @@ class WebhookAcceptance:
 
 class WebhookPayloadConflict(ValueError):
     """A delivery identifier was reused with a different payload digest."""
+
+
+class SyncAlreadyRunning(RuntimeError):
+    """A sync lease already exists for the connector and scope."""
+
+
+@dataclass(frozen=True, slots=True)
+class SyncRun:
+    id: str
+    connector_key: str
+    scope: str
+    status: str
+    pages_processed: int
+    requested_at: datetime
+
+
+class SyncRunRepository:
+    def __init__(self, pool: asyncpg.Pool) -> None:
+        self.pool = pool
+
+    async def begin(self, connector_key: str, scope: str, owner: str, lease_seconds: int) -> str:
+        run_id = uuid4()
+        try:
+            async with self.pool.acquire() as connection, connection.transaction():
+                await connection.execute(
+                    """INSERT INTO sync_runs(id, connector_key, scope, status)
+                    VALUES($1, $2, $3, 'REQUESTED')""",
+                    run_id,
+                    connector_key,
+                    scope,
+                )
+                claimed = await connection.fetchval(
+                    """UPDATE sync_runs SET status = 'CLAIMED', lease_owner = $2,
+                        lease_until = now() + ($3 * interval '1 second'), started_at = now()
+                    WHERE id = $1 AND status = 'REQUESTED' RETURNING id""",
+                    run_id,
+                    owner,
+                    lease_seconds,
+                )
+                if claimed is None:
+                    raise RuntimeError("new sync run could not be claimed")
+                await connection.execute(
+                    "UPDATE sync_runs SET status = 'RUNNING' WHERE id = $1 AND status = 'CLAIMED'",
+                    run_id,
+                )
+        except asyncpg.UniqueViolationError as error:
+            raise SyncAlreadyRunning("a sync is already active for this connector scope") from error
+        return str(run_id)
+
+    async def commit_page(
+        self,
+        *,
+        run_id: str,
+        owner: str,
+        connector_key: str,
+        scope: str,
+        records: tuple[tuple[str, dict[str, Any]], ...],
+        next_cursor: str | None,
+        expected_cursor_version: int,
+        max_attempts: int,
+        lease_seconds: int,
+    ) -> tuple[int, int]:
+        """Atomically enqueue a fetched page, checkpoint its cursor, and extend its lease."""
+        new_jobs = 0
+        async with self.pool.acquire() as connection, connection.transaction():
+            for idempotency_key, payload in records:
+                inserted = await connection.fetchval(
+                    """INSERT INTO ingestion_jobs(
+                        id, idempotency_key, provider, source_kind, raw_payload,
+                        status, max_attempts
+                    ) VALUES($1, $2, $3, 'REST_POLL', $4::jsonb, 'RECEIVED', $5)
+                    ON CONFLICT(idempotency_key) DO NOTHING RETURNING id""",
+                    uuid4(),
+                    idempotency_key,
+                    connector_key,
+                    _json(payload),
+                    max_attempts,
+                )
+                if inserted is not None:
+                    new_jobs += 1
+            cursor_row = await connection.fetchrow(
+                """INSERT INTO sync_cursors(connector_key, scope, cursor, version)
+                SELECT $1, $2, $3::jsonb, 1
+                WHERE $4 = 0 OR EXISTS (
+                    SELECT 1 FROM sync_cursors WHERE connector_key = $1 AND scope = $2
+                )
+                ON CONFLICT(connector_key, scope) DO UPDATE SET
+                  cursor = EXCLUDED.cursor,
+                  version = sync_cursors.version + 1,
+                  updated_at = now()
+                WHERE sync_cursors.version = $4
+                RETURNING version""",
+                connector_key,
+                scope,
+                _json(next_cursor) if next_cursor is not None else "null",
+                expected_cursor_version,
+            )
+            if cursor_row is None:
+                raise RuntimeError("cursor compare-and-set conflict during page commit")
+            run_row = await connection.fetchrow(
+                """UPDATE sync_runs SET pages_processed = pages_processed + 1,
+                    cursor_after = $4::jsonb,
+                    lease_until = now() + ($3 * interval '1 second')
+                WHERE id = $1 AND status = 'RUNNING' AND lease_owner = $2
+                RETURNING pages_processed""",
+                UUID(run_id),
+                owner,
+                lease_seconds,
+                _json(next_cursor) if next_cursor is not None else "null",
+            )
+            if run_row is None:
+                raise RuntimeError("sync run lease was lost before page commit")
+            return int(cursor_row["version"]), new_jobs
+
+    async def finish(self, run_id: str, owner: str) -> None:
+        async with self.pool.acquire() as connection:
+            row = await connection.fetchval(
+                """UPDATE sync_runs SET status = 'SUCCEEDED', completed_at = now(),
+                    lease_owner = NULL, lease_until = NULL
+                WHERE id = $1 AND status = 'RUNNING' AND lease_owner = $2 RETURNING id""",
+                UUID(run_id),
+                owner,
+            )
+        if row is None:
+            raise RuntimeError("sync run could not be marked successful because its lease was lost")
+
+    async def fail(self, run_id: str, owner: str, code: str, message: str) -> None:
+        async with self.pool.acquire() as connection:
+            await connection.execute(
+                """UPDATE sync_runs SET status = 'FAILED_RETRYABLE', failure_code = $3,
+                    failure_message = $4, completed_at = now(), lease_owner = NULL, lease_until = NULL
+                WHERE id = $1 AND status IN ('RUNNING', 'CLAIMED') AND lease_owner = $2""",
+                UUID(run_id),
+                owner,
+                code[:128],
+                message[:1000],
+            )
 
 
 def _json(value: Any) -> str:
@@ -53,10 +190,11 @@ class ConnectorRepository:
 
     async def list(self) -> list[asyncpg.Record]:
         async with self.pool.acquire() as connection:
-            return await connection.fetch(
-                "SELECT connector_key, kind, enabled, config, created_at, updated_at "
-                "FROM connectors ORDER BY connector_key"
+            rows = await connection.fetch(
+                "SELECT connector_key, kind, enabled, config, created_at, updated_at FROM connectors "
+                "ORDER BY connector_key"
             )
+            return cast(list[asyncpg.Record], rows)
 
 
 class JobRepository:
@@ -280,7 +418,10 @@ class CursorRepository:
         async with self.pool.acquire() as connection, connection.transaction():
             row = await connection.fetchrow(
                 """INSERT INTO sync_cursors(connector_key, scope, cursor, version)
-                    VALUES($1, $2, $3::jsonb, 1)
+                    SELECT $1, $2, $3::jsonb, 1
+                    WHERE $4 = 0 OR EXISTS (
+                        SELECT 1 FROM sync_cursors WHERE connector_key = $1 AND scope = $2
+                    )
                     ON CONFLICT(connector_key, scope) DO UPDATE SET
                       cursor = EXCLUDED.cursor,
                       version = sync_cursors.version + 1,

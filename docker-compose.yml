@@ -23,16 +23,31 @@ services:
       timeout: 3s
       retries: 10
 
+  mock-upstream:
+    build: .
+    command: ["python", "-m", "uvicorn", "pulsesync.mock_upstream:app", "--host", "0.0.0.0", "--port", "9000"]
+    ports:
+      - "9002:9000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   app:
     build: .
     env_file:
       - .env.example
+    environment:
+      MOCK_REST_BASE_URL: http://mock-upstream:9000
     ports:
       - "8001:8000"
     depends_on:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      mock-upstream:
         condition: service_healthy
 
 volumes:
