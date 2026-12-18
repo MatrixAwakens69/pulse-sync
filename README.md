@@ -91,9 +91,9 @@ docker compose up --build
 
 The API is available at:
 
-- <http://localhost:8000>
-- Interactive API documentation: <http://localhost:8000/docs>
-- OpenAPI JSON: <http://localhost:8000/openapi.json>
+- <http://localhost:8001>
+- Interactive API documentation: <http://localhost:8001/docs>
+- OpenAPI JSON: <http://localhost:8001/openapi.json>
 
 Stop the services:
 
