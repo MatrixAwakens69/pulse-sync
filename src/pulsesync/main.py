@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import asyncpg
@@ -10,17 +11,32 @@ from redis.exceptions import RedisError
 from .config import Settings
 from .observability.logging import configure_logging
 from .observability.metrics import METRICS
+from .persistence.migrations import MigrationRunner
 
 configure_logging()
 logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = Settings.from_env()
     app.state.settings = settings
-    app.state.db = await asyncpg.create_pool(settings.database_url, min_size=1, max_size=10)
-    app.state.redis = Redis.from_url(settings.redis_url, decode_responses=True)
+    app.state.db = await asyncpg.create_pool(
+        settings.database_url,
+        min_size=1,
+        max_size=10,
+        timeout=settings.connect_timeout_seconds,
+        command_timeout=settings.total_timeout_seconds,
+    )
+    app.state.redis = Redis.from_url(
+        settings.redis_url,
+        decode_responses=True,
+        socket_connect_timeout=settings.connect_timeout_seconds,
+        socket_timeout=settings.total_timeout_seconds,
+    )
+    migrations = await MigrationRunner.from_project_root().apply(app.state.db)
+    if migrations:
+        logger.info("database migrations applied", extra={"migration_versions": migrations})
     app.state.worker_task = None
     app.state.shutdown = asyncio.Event()
     try:
