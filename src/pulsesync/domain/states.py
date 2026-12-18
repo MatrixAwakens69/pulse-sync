@@ -76,7 +76,9 @@ _ALLOWED_TRANSITIONS: dict[type[StrEnum], dict[StrEnum, frozenset[StrEnum]]] = {
     DlqState: {
         DlqState.OPEN: frozenset({DlqState.REPLAY_REQUESTED}),
         DlqState.REPLAY_REQUESTED: frozenset({DlqState.REPLAYING, DlqState.OPEN}),
-        DlqState.REPLAYING: frozenset({DlqState.RESOLVED, DlqState.OPEN}),
+        DlqState.REPLAYING: frozenset(
+            {DlqState.REPLAY_REQUESTED, DlqState.RESOLVED, DlqState.OPEN}
+        ),
         DlqState.RESOLVED: frozenset(),
     },
 }

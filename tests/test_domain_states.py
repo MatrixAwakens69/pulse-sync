@@ -21,6 +21,10 @@ class StateTransitionTest(unittest.TestCase):
         self.assertEqual(
             transition(DlqState.OPEN, DlqState.REPLAY_REQUESTED), DlqState.REPLAY_REQUESTED
         )
+        self.assertEqual(
+            transition(DlqState.REPLAYING, DlqState.REPLAY_REQUESTED),
+            DlqState.REPLAY_REQUESTED,
+        )
         self.assertEqual(transition(DlqState.REPLAYING, DlqState.RESOLVED), DlqState.RESOLVED)
 
     def test_transition_rejects_mixed_state_machines(self) -> None:

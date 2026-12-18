@@ -12,3 +12,4 @@ dist/
 # IDE and local configuration
 .vscode/
 .env
+INTERVIEW_GUIDE.md

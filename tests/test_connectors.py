@@ -153,6 +153,23 @@ class NormalizationTest(unittest.TestCase):
         self.assertEqual(event.payload, {"name": "Avery"})
         self.assertEqual(event.source_updated_at.isoformat(), "2026-01-02T10:00:00+00:00")
 
+    def test_entity_id_is_not_mistaken_for_event_id(self) -> None:
+        original = {
+            "id": "contact-1",
+            "event_type": "contact.updated",
+            "updated_at": "2026-01-02T10:00:00Z",
+            "data": {"name": "Avery"},
+        }
+        changed = {
+            **original,
+            "updated_at": "2026-01-03T10:00:00Z",
+            "data": {"name": "Morgan"},
+        }
+        first_event = normalize_rest_record("fixture-crm", original)
+        second_event = normalize_rest_record("fixture-crm", changed)
+        self.assertIsNone(first_event.source_event_id)
+        self.assertNotEqual(first_event.idempotency_key, second_event.idempotency_key)
+
     def test_webhook_stream_connector_rejects_invalid_record(self) -> None:
         connector = WebhookEventStreamConnector("provider-a")
         with self.assertRaises(NormalizationError):

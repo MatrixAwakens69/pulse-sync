@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 import asyncpg
 
 from ..domain.models import EnqueuedJob, UnifiedEvent
+from ..domain.states import DlqState, JobState, transition
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,6 +20,10 @@ class WebhookAcceptance:
 
 class WebhookPayloadConflict(ValueError):
     """A delivery identifier was reused with a different payload digest."""
+
+
+class LeaseLost(RuntimeError):
+    """The worker no longer owns the job lease and cannot commit a transition."""
 
 
 class SyncAlreadyRunning(RuntimeError):
@@ -33,6 +38,18 @@ class SyncRun:
     status: str
     pages_processed: int
     requested_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class JobClaim:
+    id: str
+    idempotency_key: str
+    provider: str
+    source_kind: str
+    raw_payload: dict[str, Any]
+    attempts: int
+    max_attempts: int
+    replay_of: str | None
 
 
 class SyncRunRepository:
@@ -123,6 +140,7 @@ class SyncRunRepository:
                     cursor_after = $4::jsonb,
                     lease_until = now() + ($3 * interval '1 second')
                 WHERE id = $1 AND status = 'RUNNING' AND lease_owner = $2
+                    AND lease_until > clock_timestamp()
                 RETURNING pages_processed""",
                 UUID(run_id),
                 owner,
@@ -138,7 +156,8 @@ class SyncRunRepository:
             row = await connection.fetchval(
                 """UPDATE sync_runs SET status = 'SUCCEEDED', completed_at = now(),
                     lease_owner = NULL, lease_until = NULL
-                WHERE id = $1 AND status = 'RUNNING' AND lease_owner = $2 RETURNING id""",
+                WHERE id = $1 AND status = 'RUNNING' AND lease_owner = $2
+                    AND lease_until > clock_timestamp() RETURNING id""",
                 UUID(run_id),
                 owner,
             )
@@ -157,9 +176,48 @@ class SyncRunRepository:
                 message[:1000],
             )
 
+    async def renew(self, run_id: str, owner: str, lease_seconds: int) -> bool:
+        async with self.pool.acquire() as connection:
+            renewed = await connection.fetchval(
+                """UPDATE sync_runs SET lease_until = clock_timestamp() +
+                    ($3 * interval '1 second')
+                WHERE id = $1 AND status = 'RUNNING' AND lease_owner = $2
+                    AND lease_until > clock_timestamp() RETURNING id""",
+                UUID(run_id),
+                owner,
+                lease_seconds,
+            )
+            return renewed is not None
+
+    async def list(self, limit: int = 50, offset: int = 0) -> list[asyncpg.Record]:
+        _validate_page(limit, offset)
+        async with self.pool.acquire() as connection:
+            rows = await connection.fetch(
+                """SELECT id, connector_key, scope, status, pages_processed, requested_at,
+                    started_at, completed_at, failure_code, failure_message
+                FROM sync_runs ORDER BY requested_at DESC LIMIT $1 OFFSET $2""",
+                limit,
+                offset,
+            )
+            return cast(list[asyncpg.Record], rows)
+
+    async def get(self, run_id: str) -> asyncpg.Record | None:
+        async with self.pool.acquire() as connection:
+            return await connection.fetchrow(
+                """SELECT id, connector_key, scope, status, pages_processed, requested_at,
+                    started_at, completed_at, failure_code, failure_message
+                FROM sync_runs WHERE id = $1""",
+                UUID(run_id),
+            )
+
 
 def _json(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
+def _validate_page(limit: int, offset: int) -> None:
+    if limit < 1 or limit > 200 or offset < 0:
+        raise ValueError("limit must be 1..200 and offset must be non-negative")
 
 
 class ConnectorRepository:
@@ -195,6 +253,14 @@ class ConnectorRepository:
                 "ORDER BY connector_key"
             )
             return cast(list[asyncpg.Record], rows)
+
+    async def get(self, connector_key: str) -> asyncpg.Record | None:
+        async with self.pool.acquire() as connection:
+            return await connection.fetchrow(
+                """SELECT connector_key, kind, enabled, config, created_at, updated_at
+                FROM connectors WHERE connector_key = $1""",
+                connector_key,
+            )
 
 
 class JobRepository:
@@ -250,6 +316,302 @@ class JobRepository:
             return await connection.fetchrow(
                 "SELECT * FROM ingestion_jobs WHERE id = $1", UUID(job_id)
             )
+
+    async def claim_batch(
+        self,
+        owner: str,
+        *,
+        limit: int,
+        lease_seconds: int,
+        provider: str | None = None,
+    ) -> list[JobClaim]:
+        if limit < 1 or lease_seconds < 1:
+            raise ValueError("claim limit and lease duration must be positive")
+        async with self.pool.acquire() as connection, connection.transaction():
+            expired = await connection.fetch(
+                """SELECT * FROM ingestion_jobs
+                WHERE status IN ('CLAIMED', 'PROCESSING') AND lease_until <= clock_timestamp()
+                  AND ($1::text IS NULL OR provider = $1)
+                ORDER BY lease_until FOR UPDATE SKIP LOCKED""",
+                provider,
+            )
+            for row in expired:
+                previous = JobState(str(row["status"]))
+                if int(row["attempts"]) >= int(row["max_attempts"]):
+                    transition(previous, JobState.DLQED)
+                    if row["replay_of"] is not None:
+                        await self._mark_replay_failed(
+                            connection,
+                            row,
+                            "WORKER_LEASE_EXHAUSTED",
+                            "worker lease expired after the final permitted attempt",
+                        )
+                    else:
+                        await self._insert_dead_letter(
+                            connection,
+                            row,
+                            "WORKER_LEASE_EXHAUSTED",
+                            "worker lease expired after the final permitted attempt",
+                        )
+                    await connection.execute(
+                        """UPDATE ingestion_jobs SET status = 'DLQED', lease_owner = NULL,
+                            lease_until = NULL, failure_code = 'WORKER_LEASE_EXHAUSTED',
+                            last_error = 'worker lease expired after the final permitted attempt',
+                            updated_at = now(), completed_at = now() WHERE id = $1""",
+                        row["id"],
+                    )
+                else:
+                    transition(previous, JobState.RETRY_WAIT)
+                    if row["replay_of"] is not None:
+                        dlq_status = await connection.fetchval(
+                            "SELECT status FROM dead_letter_items WHERE job_id = $1 FOR UPDATE",
+                            row["replay_of"],
+                        )
+                        if dlq_status is None:
+                            raise RuntimeError("replay job refers to a missing DLQ item")
+                        if dlq_status == DlqState.REPLAYING.value:
+                            transition(DlqState.REPLAYING, DlqState.REPLAY_REQUESTED)
+                        elif dlq_status != DlqState.REPLAY_REQUESTED.value:
+                            raise RuntimeError(
+                                f"cannot recover replay while DLQ state is {dlq_status}"
+                            )
+                        await connection.execute(
+                            """UPDATE dead_letter_items SET status = 'REPLAY_REQUESTED', updated_at = now()
+                            WHERE job_id = $1""",
+                            row["replay_of"],
+                        )
+                    await connection.execute(
+                        """UPDATE ingestion_jobs SET status = 'RETRY_WAIT', lease_owner = NULL,
+                            lease_until = NULL, failure_code = 'WORKER_LEASE_EXPIRED',
+                            last_error = 'worker lease expired', available_at = now(), updated_at = now()
+                        WHERE id = $1""",
+                        row["id"],
+                    )
+
+            rows = await connection.fetch(
+                """WITH candidates AS (
+                    SELECT id FROM ingestion_jobs
+                    WHERE status IN ('RECEIVED', 'RETRY_WAIT')
+                      AND available_at <= clock_timestamp() AND attempts < max_attempts
+                                            AND ($4::text IS NULL OR provider = $4)
+                    ORDER BY available_at, created_at
+                    FOR UPDATE SKIP LOCKED LIMIT $1
+                )
+                UPDATE ingestion_jobs AS job SET
+                    status = 'CLAIMED', attempts = job.attempts + 1,
+                    lease_owner = $2,
+                    lease_until = clock_timestamp() + ($3 * interval '1 second'),
+                    updated_at = now()
+                FROM candidates WHERE job.id = candidates.id
+                RETURNING job.id, job.idempotency_key, job.provider, job.source_kind,
+                    job.raw_payload, job.attempts, job.max_attempts, job.replay_of""",
+                limit,
+                owner,
+                lease_seconds,
+                provider,
+            )
+            return [_claim_from_row(row) for row in rows]
+
+    async def mark_processing(self, job_id: str, owner: str) -> None:
+        async with self.pool.acquire() as connection, connection.transaction():
+            row = await connection.fetchrow(
+                """UPDATE ingestion_jobs SET status = 'PROCESSING', updated_at = now()
+                WHERE id = $1 AND status = 'CLAIMED' AND lease_owner = $2
+                  AND lease_until > clock_timestamp()
+                RETURNING replay_of""",
+                UUID(job_id),
+                owner,
+            )
+            if row is None:
+                raise LeaseLost("job lease is no longer owned by this worker")
+            if row["replay_of"] is not None:
+                transition(DlqState.REPLAY_REQUESTED, DlqState.REPLAYING)
+                replay_row = await connection.fetchrow(
+                    """UPDATE dead_letter_items SET status = 'REPLAYING', updated_at = now()
+                    WHERE job_id = $1 AND status = 'REPLAY_REQUESTED' RETURNING id""",
+                    row["replay_of"],
+                )
+                if replay_row is None:
+                    raise RuntimeError("replay DLQ item is not in REPLAY_REQUESTED state")
+
+    async def fail(
+        self,
+        job_id: str,
+        owner: str,
+        *,
+        failure_code: str,
+        reason: str,
+        retryable: bool,
+        retry_delay_seconds: float,
+    ) -> JobState:
+        async with self.pool.acquire() as connection, connection.transaction():
+            row = await connection.fetchrow(
+                """SELECT * FROM ingestion_jobs WHERE id = $1 AND status = 'PROCESSING'
+                    AND lease_owner = $2 AND lease_until > clock_timestamp() FOR UPDATE""",
+                UUID(job_id),
+                owner,
+            )
+            if row is None:
+                raise LeaseLost("job lease is no longer owned by this worker")
+            current = JobState(str(row["status"]))
+            can_retry = retryable and int(row["attempts"]) < int(row["max_attempts"])
+            target = JobState.RETRY_WAIT if can_retry else JobState.DLQED
+            transition(current, target)
+            if can_retry:
+                if row["replay_of"] is not None:
+                    dlq_status = await connection.fetchval(
+                        "SELECT status FROM dead_letter_items WHERE job_id = $1 FOR UPDATE",
+                        row["replay_of"],
+                    )
+                    if dlq_status != DlqState.REPLAYING.value:
+                        raise RuntimeError("replay DLQ item is not in REPLAYING state")
+                    transition(DlqState.REPLAYING, DlqState.REPLAY_REQUESTED)
+                    await connection.execute(
+                        """UPDATE dead_letter_items SET status = 'REPLAY_REQUESTED', updated_at = now()
+                        WHERE job_id = $1""",
+                        row["replay_of"],
+                    )
+                await connection.execute(
+                    """UPDATE ingestion_jobs SET status = 'RETRY_WAIT', available_at =
+                        clock_timestamp() + ($3 * interval '1 second'), lease_owner = NULL,
+                        lease_until = NULL, failure_code = $4, last_error = $5, updated_at = now()
+                    WHERE id = $1 AND lease_owner = $2""",
+                    UUID(job_id),
+                    owner,
+                    max(0.0, retry_delay_seconds),
+                    failure_code[:128],
+                    reason[:1000],
+                )
+                return target
+
+            if row["replay_of"] is not None:
+                await self._mark_replay_failed(connection, row, failure_code, reason)
+            else:
+                await self._insert_dead_letter(connection, row, failure_code, reason)
+            await connection.execute(
+                """UPDATE ingestion_jobs SET status = 'DLQED', lease_owner = NULL,
+                    lease_until = NULL, failure_code = $3, last_error = $4,
+                    updated_at = now(), completed_at = now()
+                WHERE id = $1 AND lease_owner = $2""",
+                UUID(job_id),
+                owner,
+                failure_code[:128],
+                reason[:1000],
+            )
+            return target
+
+    async def _insert_dead_letter(
+        self,
+        connection: asyncpg.Connection,
+        row: asyncpg.Record,
+        failure_code: str,
+        reason: str,
+    ) -> None:
+        if row["replay_of"] is not None:
+            return
+        await connection.execute(
+            """INSERT INTO dead_letter_items(
+                id, job_id, failure_code, failure_reason, attempt_count, raw_payload, status
+            ) VALUES($1, $2, $3, $4, $5, $6::jsonb, 'OPEN')
+            ON CONFLICT(job_id) DO UPDATE SET
+                failure_code = EXCLUDED.failure_code,
+                failure_reason = EXCLUDED.failure_reason,
+                attempt_count = EXCLUDED.attempt_count,
+                status = 'OPEN', updated_at = now()""",
+            uuid4(),
+            row["id"],
+            failure_code[:128],
+            reason[:1000],
+            int(row["attempts"]),
+            _json(_decode_json_object(row["raw_payload"])),
+        )
+
+    async def _mark_replay_failed(
+        self,
+        connection: asyncpg.Connection,
+        row: asyncpg.Record,
+        failure_code: str,
+        reason: str,
+    ) -> None:
+        dlq = await connection.fetchrow(
+            "SELECT status FROM dead_letter_items WHERE job_id = $1 FOR UPDATE",
+            row["replay_of"],
+        )
+        if dlq is None:
+            raise RuntimeError("replay job refers to a missing DLQ item")
+        current = DlqState(str(dlq["status"]))
+        if current in {DlqState.REPLAYING, DlqState.REPLAY_REQUESTED}:
+            transition(current, DlqState.OPEN)
+        else:
+            raise RuntimeError(f"cannot fail replay while DLQ state is {current.value}")
+        await connection.execute(
+            """UPDATE dead_letter_items SET status = 'OPEN', failure_code = $2,
+                failure_reason = $3, attempt_count = attempt_count + 1, updated_at = now()
+            WHERE job_id = $1""",
+            row["replay_of"],
+            failure_code[:128],
+            reason[:1000],
+        )
+
+    async def request_replay(self, dlq_id: str, max_attempts: int) -> EnqueuedJob:
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be at least one")
+        async with self.pool.acquire() as connection, connection.transaction():
+            dlq = await connection.fetchrow(
+                """SELECT dlq.*, job.provider, job.source_kind, job.raw_payload
+                FROM dead_letter_items AS dlq JOIN ingestion_jobs AS job ON job.id = dlq.job_id
+                WHERE dlq.id = $1 FOR UPDATE OF dlq""",
+                UUID(dlq_id),
+            )
+            if dlq is None:
+                raise KeyError("DLQ item not found")
+            if dlq["status"] != "OPEN":
+                raise ValueError("DLQ item is not available for replay")
+            transition(DlqState.OPEN, DlqState.REPLAY_REQUESTED)
+            replay_id = uuid4()
+            idempotency_key = f"replay:{dlq['job_id']}:{uuid4()}"
+            row = await connection.fetchrow(
+                """INSERT INTO ingestion_jobs(
+                    id, idempotency_key, provider, source_kind, raw_payload, status,
+                    max_attempts, replay_of
+                ) VALUES($1, $2, $3, $4, $5::jsonb, 'RECEIVED', $6, $7)
+                RETURNING id, idempotency_key, provider, source_kind, status, attempts, created_at""",
+                replay_id,
+                idempotency_key,
+                dlq["provider"],
+                dlq["source_kind"],
+                _json(_decode_json_object(dlq["raw_payload"])),
+                max_attempts,
+                dlq["job_id"],
+            )
+            if row is None:
+                raise RuntimeError("replay job creation returned no row")
+            await connection.execute(
+                """UPDATE dead_letter_items SET status = 'REPLAY_REQUESTED',
+                    replay_job_id = $2, updated_at = now() WHERE id = $1""",
+                UUID(dlq_id),
+                replay_id,
+            )
+            return _job_from_row(row)
+
+    async def list_dead_letters(
+        self, *, status: str | None = None, limit: int = 50, offset: int = 0
+    ) -> list[asyncpg.Record]:
+        _validate_page(limit, offset)
+        allowed_statuses = {"OPEN", "REPLAY_REQUESTED", "REPLAYING", "RESOLVED"}
+        if status is not None and status not in allowed_statuses:
+            raise ValueError("unsupported dead-letter status")
+        async with self.pool.acquire() as connection:
+            rows = await connection.fetch(
+                """SELECT id, job_id, failure_code, failure_reason, attempt_count, status,
+                    replay_job_id, created_at, updated_at, resolved_at
+                FROM dead_letter_items WHERE ($1::text IS NULL OR status = $1)
+                ORDER BY created_at DESC LIMIT $2 OFFSET $3""",
+                status,
+                limit,
+                offset,
+            )
+            return cast(list[asyncpg.Record], rows)
 
 
 class WebhookRepository:
@@ -339,55 +701,41 @@ class EventRepository:
         Returns False if this exact provider/idempotency-key pair was already persisted.
         A stale event is recorded in history but cannot replace newer entity state.
         """
-        async with self.pool.acquire() as connection:  # noqa: SIM117
-            async with connection.transaction():
-                event_id = uuid4()
-                inserted = await connection.fetchval(
-                    """INSERT INTO ingested_events(
-                        id, job_id, provider, idempotency_key, source_event_id,
-                        event_type, entity_type, entity_id, source_updated_at, payload
-                    ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
-                    ON CONFLICT(provider, idempotency_key) DO NOTHING
-                    RETURNING id""",
-                    event_id,
-                    UUID(event.job_id) if event.job_id else None,
-                    event.provider,
-                    event.idempotency_key,
-                    event.source_event_id,
-                    event.event_type,
-                    event.entity_type,
-                    event.entity_id,
-                    event.source_updated_at,
-                    _json(event.payload),
-                )
-                if inserted is None:
-                    return False
+        async with self.pool.acquire() as connection, connection.transaction():
+            return await _persist_event(connection, event)
+
+    async def persist_and_complete_job(self, event: UnifiedEvent, job_id: str, owner: str) -> bool:
+        async with self.pool.acquire() as connection, connection.transaction():
+            job = await connection.fetchrow(
+                """SELECT replay_of, receipt_id FROM ingestion_jobs WHERE id = $1 AND status = 'PROCESSING'
+                    AND lease_owner = $2 AND lease_until > clock_timestamp() FOR UPDATE""",
+                UUID(job_id),
+                owner,
+            )
+            if job is None:
+                raise LeaseLost("job lease is no longer owned by this worker")
+            inserted = await _persist_event(connection, event)
+            if job["receipt_id"] is not None:
                 await connection.execute(
-                    """INSERT INTO unified_entities(
-                        provider, entity_type, entity_id, payload, source_updated_at, last_event_id
-                    ) VALUES($1, $2, $3, $4::jsonb, $5, $6)
-                    ON CONFLICT(provider, entity_type, entity_id) DO UPDATE SET
-                      payload = EXCLUDED.payload,
-                      source_updated_at = EXCLUDED.source_updated_at,
-                      last_event_id = EXCLUDED.last_event_id,
-                      version = unified_entities.version + 1,
-                      updated_at = now()
-                    WHERE (
-                      EXCLUDED.source_updated_at IS NOT NULL AND (
-                        unified_entities.source_updated_at IS NULL OR
-                        EXCLUDED.source_updated_at > unified_entities.source_updated_at
-                      )
-                    ) OR (
-                      EXCLUDED.source_updated_at IS NULL AND unified_entities.source_updated_at IS NULL
-                    )""",
-                    event.provider,
-                    event.entity_type,
-                    event.entity_id,
-                    _json(event.payload),
-                    event.source_updated_at,
-                    event_id,
+                    "UPDATE webhook_receipts SET status = 'PROCESSED' WHERE id = $1",
+                    job["receipt_id"],
                 )
-                return True
+            await connection.execute(
+                """UPDATE ingestion_jobs SET status = 'SUCCEEDED', lease_owner = NULL,
+                    lease_until = NULL, updated_at = now(), completed_at = now()
+                WHERE id = $1 AND lease_owner = $2""",
+                UUID(job_id),
+                owner,
+            )
+            if job["replay_of"] is not None:
+                transition(DlqState.REPLAYING, DlqState.RESOLVED)
+                await connection.execute(
+                    """UPDATE dead_letter_items SET status = 'RESOLVED', resolved_at = now(),
+                        updated_at = now()
+                    WHERE job_id = $1""",
+                    job["replay_of"],
+                )
+            return inserted
 
 
 class CursorRepository:
@@ -436,6 +784,71 @@ class CursorRepository:
             if row is None:
                 raise RuntimeError("cursor compare-and-set conflict")
             return int(row["version"])
+
+
+async def _persist_event(connection: asyncpg.Connection, event: UnifiedEvent) -> bool:
+    event_id = uuid4()
+    inserted = await connection.fetchval(
+        """INSERT INTO ingested_events(
+            id, job_id, provider, idempotency_key, source_event_id,
+            event_type, entity_type, entity_id, source_updated_at, payload
+        ) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
+        ON CONFLICT(provider, idempotency_key) DO NOTHING RETURNING id""",
+        event_id,
+        UUID(event.job_id) if event.job_id else None,
+        event.provider,
+        event.idempotency_key,
+        event.source_event_id,
+        event.event_type,
+        event.entity_type,
+        event.entity_id,
+        event.source_updated_at,
+        _json(event.payload),
+    )
+    if inserted is None:
+        return False
+    await connection.execute(
+        """INSERT INTO unified_entities(
+            provider, entity_type, entity_id, payload, source_updated_at, last_event_id
+        ) VALUES($1, $2, $3, $4::jsonb, $5, $6)
+        ON CONFLICT(provider, entity_type, entity_id) DO UPDATE SET
+          payload = EXCLUDED.payload,
+          source_updated_at = EXCLUDED.source_updated_at,
+          last_event_id = EXCLUDED.last_event_id,
+          version = unified_entities.version + 1,
+          updated_at = now()
+        WHERE (EXCLUDED.source_updated_at IS NOT NULL AND (
+            unified_entities.source_updated_at IS NULL OR
+            EXCLUDED.source_updated_at > unified_entities.source_updated_at
+        )) OR (EXCLUDED.source_updated_at IS NULL AND unified_entities.source_updated_at IS NULL)""",
+        event.provider,
+        event.entity_type,
+        event.entity_id,
+        _json(event.payload),
+        event.source_updated_at,
+        event_id,
+    )
+    return True
+
+
+def _decode_json_object(value: Any) -> dict[str, Any]:
+    decoded = json.loads(value) if isinstance(value, str) else value
+    if not isinstance(decoded, dict):
+        raise TypeError("persisted job payload must be a JSON object")
+    return decoded
+
+
+def _claim_from_row(row: asyncpg.Record) -> JobClaim:
+    return JobClaim(
+        id=str(row["id"]),
+        idempotency_key=str(row["idempotency_key"]),
+        provider=str(row["provider"]),
+        source_kind=str(row["source_kind"]),
+        raw_payload=_decode_json_object(row["raw_payload"]),
+        attempts=int(row["attempts"]),
+        max_attempts=int(row["max_attempts"]),
+        replay_of=str(row["replay_of"]) if row["replay_of"] is not None else None,
+    )
 
 
 def _job_from_row(row: asyncpg.Record) -> EnqueuedJob:

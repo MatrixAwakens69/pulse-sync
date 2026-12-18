@@ -37,7 +37,10 @@ services:
   app:
     build: .
     env_file:
-      - .env.example
+      - path: .env.example
+        required: true
+      - path: .env
+        required: false
     environment:
       MOCK_REST_BASE_URL: http://mock-upstream:9000
     ports:

@@ -1,19 +1,21 @@
 import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 import asyncpg
 from fastapi import FastAPI, Request, Response
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
+from .api.operations import router as operations_router
 from .api.webhooks import router as webhook_router
 from .config import Settings
 from .observability.logging import configure_logging
 from .observability.metrics import METRICS
 from .persistence.migrations import MigrationRunner
 from .persistence.repositories import JobRepository, WebhookRepository
+from .workers.jobs import JobWorker
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -41,8 +43,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("database migrations applied", extra={"migration_versions": migrations})
     app.state.job_repository = JobRepository(app.state.db)
     app.state.webhook_repository = WebhookRepository(app.state.db, app.state.job_repository)
-    app.state.worker_task = None
     app.state.shutdown = asyncio.Event()
+    worker = JobWorker(
+        app.state.db,
+        claim_size=settings.job_claims,
+        lease_seconds=settings.job_lease_seconds,
+    )
+    app.state.worker_task = asyncio.create_task(worker.run(app.state.shutdown))
     try:
         yield
     finally:
@@ -53,12 +60,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await asyncio.wait_for(task, timeout=settings.shutdown_timeout_seconds)
             except TimeoutError:
                 task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
         await app.state.redis.aclose()
         await app.state.db.close()
 
 
 app = FastAPI(title="PulseSync", version="0.1.0", lifespan=lifespan)
 app.include_router(webhook_router)
+app.include_router(operations_router)
 
 
 @app.get("/healthz")

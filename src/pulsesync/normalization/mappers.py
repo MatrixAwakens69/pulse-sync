@@ -63,9 +63,11 @@ def normalize_record(provider: str, record: dict[str, Any]) -> UnifiedEvent:
     if not isinstance(entity_id, (str, int)) or not str(entity_id).strip():
         raise NormalizationError("entity ID is required")
 
-    source_event_id = record.get("event_id", record.get("delivery_id"))
+    source_event_id = record.get("event_id")
     if source_event_id is None:
-        source_event_id = record.get("id")
+        source_event_id = record.get("delivery_id")
+    if source_event_id is None:
+        source_event_id = record.get("source_event_id")
     if source_event_id is not None and not isinstance(source_event_id, (str, int)):
         raise NormalizationError("event ID must be a string or integer")
 

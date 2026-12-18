@@ -1,6 +1,6 @@
 # PulseSync
 
-PulseSync is a resilient multi-source SaaS webhook and API ingestion engine being built with Python, FastAPI, `asyncio`, PostgreSQL, Redis, and Docker. It is designed to receive webhook deliveries, poll external APIs, normalize provider-specific payloads, and persist canonical event state safely under retries, duplicate deliveries, and worker restarts.
+PulseSync is a resilient SaaS webhook and API ingestion service built with Python, FastAPI, `asyncio`, PostgreSQL, Redis, and Docker. It accepts signed webhook deliveries, polls paginated REST APIs, normalizes provider-specific records, and durably processes them with idempotency, worker leases, retries, rate limits, a circuit breaker, and dead-letter replay.
 
 PulseSync is useful as a foundation for SaaS integrations that require:
 
@@ -14,7 +14,7 @@ PulseSync is useful as a foundation for SaaS integrations that require:
 
 ## Current project status
 
-The repository currently includes the application bootstrap, typed environment configuration, JSON logging, Prometheus-compatible text metrics, health/readiness/metrics endpoints, Docker services, and the implementation plan. PostgreSQL migrations, webhook ingestion, connectors, workers, and DLQ processing are implemented incrementally in subsequent development steps.
+The repository includes versioned plain-SQL migrations, direct asynchronous PostgreSQL repositories, signed webhook ingress, paginated REST synchronization, a durable job worker, retry/backoff, Redis rate limiting with a PostgreSQL fallback, a PostgreSQL-coordinated circuit breaker, dead-letter replay, token-protected operations endpoints, and Docker-based verification. Sync runs are started on demand through the operations API; a periodic scheduler and a live event-stream transport are not included yet.
 
 ## Technology
 
@@ -76,14 +76,15 @@ Update `.env` or export the variables in your shell. Required settings include:
 | `DATABASE_URL` | PostgreSQL connection URL |
 | `REDIS_URL` | Redis connection URL |
 | `WEBHOOK_SECRET` | Secret used to verify webhook signatures |
+| `OPERATIONS_TOKEN` | Token required in the `X-Operations-Token` header for administrative endpoints |
 
-Optional settings include payload limits, lease durations, attempt limits, HTTP timeouts, and shutdown timeout. See `.env.example` for defaults.
+Optional settings include payload limits, lease durations, attempt limits, HTTP timeouts, and shutdown timeout. See `.env.example` for local-only defaults. Copy it to `.env` and replace both local tokens before using the service outside a private development machine; Compose loads `.env` as an override when present.
 
 Never commit real secrets or `.env` files.
 
 ## Running locally with Docker
 
-Build and start PostgreSQL, Redis, and the application:
+Build and start PostgreSQL, Redis, the mock upstream, and the application:
 
 ```powershell
 docker compose up --build
@@ -125,11 +126,42 @@ The process loads required environment variables at startup and fails fast when 
 | `GET` | `/healthz` | Basic process health |
 | `GET` | `/readyz` | PostgreSQL and Redis readiness |
 | `GET` | `/metrics` | Prometheus-compatible text metrics |
+| `POST` | `/webhooks/{provider}` | Verify HMAC, deduplicate a delivery, and durably enqueue a job |
+| `GET` | `/operations/connectors` | List configured connectors; requires `X-Operations-Token` |
+| `POST` | `/operations/connectors` | Create or update a connector; requires `X-Operations-Token` |
+| `GET` | `/operations/connectors/{key}` | Connector health and cursor status; requires `X-Operations-Token` |
+| `POST` | `/operations/connectors/{key}/sync?scope=default` | Trigger a paginated REST sync; requires `X-Operations-Token` |
+| `GET` | `/operations/sync-runs` | Paginated sync-run history; requires `X-Operations-Token` |
+| `GET` | `/operations/sync-runs/{run_id}` | Inspect one sync run; requires `X-Operations-Token` |
+| `GET` | `/operations/dlq?status=OPEN` | Inspect dead-letter entries without returning payloads; requires `X-Operations-Token` |
+| `POST` | `/operations/dlq/{dlq_id}/replay` | Queue a replay of an open dead-letter job; requires `X-Operations-Token` |
 | `GET` | `/docs` | Interactive FastAPI documentation |
+
+### Try the mock REST connector
+
+The mock upstream is reachable by the application container at `http://mock-upstream:9000`. In PowerShell, use the local development token from `.env.example` (or your own `.env` value):
+
+```powershell
+$headers = @{ "X-Operations-Token" = "change-me-local-only" }
+$body = @{
+	connector_key = "demo"
+	kind = "REST_POLL"
+	enabled = $true
+	config = @{ base_url = "http://mock-upstream:9000"; page_size = 2 }
+} | ConvertTo-Json -Depth 10
+Invoke-RestMethod -Method Post -Uri "http://localhost:8001/operations/connectors" `
+	-Headers $headers -ContentType "application/json" -Body $body
+Invoke-RestMethod -Method Post `
+	-Uri "http://localhost:8001/operations/connectors/demo/sync?scope=sample" `
+	-Headers $headers
+Invoke-RestMethod -Uri "http://localhost:8001/operations/connectors/demo" -Headers $headers
+```
+
+The mock service contains five records. A successful sync checkpoints pages in PostgreSQL and queues the records; the background worker normalizes them into event history and current entity state. Connector configuration responses redact fields whose names contain `token`, `secret`, or `password`.
 
 ## Testing
 
-Run the standard-library test suite:
+Run the standard-library test suite. PostgreSQL-backed cases use the local Compose database and skip when it is unavailable:
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
@@ -161,11 +193,21 @@ Implementation follows the step-by-step plan in `PLAN.md`. Each step should:
 
 ## Security notes
 
-- Keep `WEBHOOK_SECRET` and database credentials out of source control.
+- Keep `WEBHOOK_SECRET`, `OPERATIONS_TOKEN`, and database credentials out of source control.
+- The example secrets are for local testing only; set unique high-entropy values before exposing the service.
 - Configure payload-size limits before accepting external traffic.
 - Verify webhook signatures before durable processing.
 - Redact provider secrets and tokens from logs and operational responses.
 - Add TLS, external secret management, and database/Redis network restrictions before production deployment.
+- Operations endpoints are disabled when `OPERATIONS_TOKEN` is unset. Protect the token as an administrative credential.
+
+## Current boundaries
+
+- REST connector runs are manually triggered and complete within the initiating HTTP request; there is no periodic scheduler yet.
+- `EVENT_STREAM` is an accepted source kind for webhook-style event payloads, not a long-lived SSE/WebSocket client.
+- Redis is used for shared rate-limit buckets; if unavailable, the limiter uses PostgreSQL. Circuit-breaker state and worker leases are PostgreSQL-coordinated.
+- The outbox table is present in the schema, but a separate outbox delivery worker is not implemented.
+- Production deployment still needs provider-specific authentication setup, TLS, secret rotation, retention policies, and operational alerting.
 
 ## Repository layout
 
