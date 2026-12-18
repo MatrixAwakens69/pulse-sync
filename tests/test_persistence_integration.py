@@ -1,3 +1,5 @@
+import asyncio
+import hashlib
 import os
 import unittest
 from datetime import UTC, datetime
@@ -12,6 +14,8 @@ from pulsesync.persistence.repositories import (
     CursorRepository,
     EventRepository,
     JobRepository,
+    WebhookPayloadConflict,
+    WebhookRepository,
 )
 
 
@@ -32,6 +36,7 @@ class PostgreSQLPersistenceIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.event_repo = EventRepository(self.pool)
         self.cursor_repo = CursorRepository(self.pool)
         self.connector_repo = ConnectorRepository(self.pool)
+        self.webhook_repo = WebhookRepository(self.pool, self.job_repo)
         await MigrationRunner.from_project_root().apply(self.pool)
         await self.connector_repo.upsert(self.connector_key, "REST_POLL", {"test": True})
 
@@ -58,6 +63,12 @@ class PostgreSQLPersistenceIntegrationTest(unittest.IsolatedAsyncioTestCase):
             )
             await connection.execute(
                 "DELETE FROM connectors WHERE connector_key = $1", self.connector_key
+            )
+            await connection.execute(
+                "DELETE FROM ingestion_jobs WHERE provider = $1", self.provider
+            )
+            await connection.execute(
+                "DELETE FROM webhook_receipts WHERE provider = $1", self.provider
             )
         await self.pool.close()
 
@@ -142,6 +153,35 @@ class PostgreSQLPersistenceIntegrationTest(unittest.IsolatedAsyncioTestCase):
             payload = json.loads(payload)
         self.assertEqual(payload, {"title": "new"})
         self.assertEqual(entity["version"], 1)
+
+    async def test_concurrent_duplicate_webhook_receipts_create_one_job(self) -> None:
+        raw_payload = {"event": "changed", "id": "record-1"}
+        payload_digest = hashlib.sha256(b'{"event":"changed","id":"record-1"}').hexdigest()
+
+        async def accept() -> object:
+            return await self.webhook_repo.accept(
+                provider=self.provider,
+                delivery_id="concurrent-delivery",
+                payload_sha256=payload_digest,
+                raw_payload=raw_payload,
+                safe_headers={"content-type": "application/json"},
+                max_attempts=4,
+            )
+
+        results = await asyncio.gather(*(accept() for _ in range(24)))
+        self.assertEqual(sum(not result.duplicate for result in results), 1)
+        self.assertEqual(len({result.receipt_id for result in results}), 1)
+        self.assertEqual(len({result.job.id for result in results if result.job is not None}), 1)
+
+        with self.assertRaises(WebhookPayloadConflict):
+            await self.webhook_repo.accept(
+                provider=self.provider,
+                delivery_id="concurrent-delivery",
+                payload_sha256="0" * 64,
+                raw_payload={"event": "different"},
+                safe_headers={},
+                max_attempts=4,
+            )
 
 
 if __name__ == "__main__":

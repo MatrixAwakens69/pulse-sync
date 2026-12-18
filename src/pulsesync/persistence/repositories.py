@@ -1,3 +1,4 @@
+import hmac
 import json
 from dataclasses import dataclass
 from datetime import datetime
@@ -14,6 +15,10 @@ class WebhookAcceptance:
     receipt_id: str
     job: EnqueuedJob | None
     duplicate: bool
+
+
+class WebhookPayloadConflict(ValueError):
+    """A delivery identifier was reused with a different payload digest."""
 
 
 def _json(value: Any) -> str:
@@ -145,12 +150,17 @@ class WebhookRepository:
                 )
                 if receipt is None:
                     existing = await connection.fetchrow(
-                        "SELECT id FROM webhook_receipts WHERE provider = $1 AND delivery_id = $2",
+                        "SELECT id, payload_sha256 FROM webhook_receipts "
+                        "WHERE provider = $1 AND delivery_id = $2",
                         provider,
                         delivery_id,
                     )
                     if existing is None:
                         raise RuntimeError("duplicate receipt conflict resolved without a row")
+                    if not hmac.compare_digest(str(existing["payload_sha256"]), payload_sha256):
+                        raise WebhookPayloadConflict(
+                            "delivery identifier was reused with a different payload"
+                        )
                     return WebhookAcceptance(str(existing["id"]), None, True)
                 job = await connection.fetchrow(
                     """INSERT INTO ingestion_jobs(

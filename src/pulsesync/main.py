@@ -8,10 +8,12 @@ from fastapi import FastAPI, Request, Response
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
+from .api.webhooks import router as webhook_router
 from .config import Settings
 from .observability.logging import configure_logging
 from .observability.metrics import METRICS
 from .persistence.migrations import MigrationRunner
+from .persistence.repositories import JobRepository, WebhookRepository
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -37,6 +39,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     migrations = await MigrationRunner.from_project_root().apply(app.state.db)
     if migrations:
         logger.info("database migrations applied", extra={"migration_versions": migrations})
+    app.state.job_repository = JobRepository(app.state.db)
+    app.state.webhook_repository = WebhookRepository(app.state.db, app.state.job_repository)
     app.state.worker_task = None
     app.state.shutdown = asyncio.Event()
     try:
@@ -54,6 +58,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="PulseSync", version="0.1.0", lifespan=lifespan)
+app.include_router(webhook_router)
 
 
 @app.get("/healthz")
